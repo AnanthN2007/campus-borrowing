@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f8f7f2"><title>Borrowed — RVCE campus exchange</title>
+  <link rel="stylesheet" href="style.css"><link rel="stylesheet" href="activity.css">
+</head>
+<body>
+  
+  <header class="site-header"><div class="header-inner">
+    <a class="brand" href="#home" aria-label="Borrowed home"><span class="brand-mark">b<span>.</span></span><span class="brand-name">borrowed<span>.</span><small>RVCE CAMPUS EXCHANGE</small></span></a>
+    <nav class="main-nav" aria-label="Main navigation"><a href="#home" data-nav="home">Explore</a><a href="#requests" data-nav="requests">Requests</a><a href="#activity" data-nav="activity">My activity</a></nav>
+    <div class="header-actions"><button class="icon-btn notification-button" data-view="notifications" aria-label="Notifications"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg><i></i></button><button class="login-link" id="accountButton">Log in <span>↗</span></button><button class="btn btn-dark" data-action="add">List an item <span>＋</span></button></div>
+    <button class="mobile-menu icon-btn" id="menuButton" aria-label="Open menu">☰</button>
+  </div></header>
+  <main id="app"></main>
+  <footer><div><a class="footer-brand" href="#home">borrowed<span>.</span></a><p>Good things are better shared.<br>Made for the RVCE community.</p></div><div><b>EXPLORE</b><a href="#home">Browse items</a><a href="#requests">Community requests</a><a href="#activity">My activity</a></div><div><b>THE DETAILS</b><a href="#locations">Pickup locations</a><a href="#profile">My profile</a><a href="#admin">Community moderation</a></div><div class="footer-note"><div><b>BEFORE YOU BORROW</b><p>Items are shared without insurance. For a dispute or problem, report it from your exchange in My activity.</p><a href="#activity">Go to My activity ↗</a></div></div><div class="footer-bottom"><span>© 2026 BORROWED. BUILT FOR RVCE.</span><span>RVCE CAMPUS EXCHANGE</span></div></footer>
+  <div id="modal" class="modal" hidden><div class="modal-backdrop" data-close></div><div class="modal-panel" role="dialog" aria-modal="true"><button class="modal-close" data-close aria-label="Close">×</button><div id="modalContent"></div></div></div>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="activity.js"></script><script src="app.js"></script>
+</body></html>

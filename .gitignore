@@ -1,0 +1,24 @@
+# Local application data and Python caches
+.campus/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.sqlite3
+*.sqlite3-*
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+
+# Installed contributor skills, QA scratch files, and export archives
+.agents/
+.qa-scratch/
+campus-borrowing.zip
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
