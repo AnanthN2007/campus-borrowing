@@ -63,7 +63,7 @@
     const issueForm = loan.status === "borrowed" && lender ? '<details><summary>Returned with a problem?</summary><form class="act-form" data-form="return_loan" data-id="' + e(loan.id) + '"><label>What is wrong with the item? The deposit stays on hold until a moderator decides.<textarea name="issue" required maxlength="1000"></textarea></label><button class="btn">Confirm return and report problem</button></form></details>' : '';
     const borrowerInfo = lender && ["pending","accepted","borrowed"].includes(loan.status) ? '<p class="act-note">Borrower record: ' + record(loan.borrowerRecord) + '</p>' : '';
     parts.push(link("messages","loanId",loan.id,"Open messages"));
-    const photoForm = ["accepted","borrowed","returned"].includes(loan.status) ? '<form class="act-form act-inline" data-form="add_photo" data-id="' + e(loan.id) + '"><label>Condition photo<input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required></label><label>Stage<select name="stage">' + (loan.status !== "returned" ? '<option value="handover">Handover</option>' : '') + (loan.status !== "accepted" ? '<option value="return"' + (loan.status === "borrowed" ? " selected" : "") + '>Return</option>' : '') + '</select></label><button class="btn">Upload photo</button></form>' : '';
+    const photoForm = ["accepted","borrowed","returned"].includes(loan.status) ? '<form class="act-form act-inline" data-form="add_photo" data-id="' + e(loan.id) + '"><label>Condition photo<input type="file" name="photo" accept="image/*" required></label><label>Stage<select name="stage">' + (loan.status !== "returned" ? '<option value="handover">Handover</option>' : '') + (loan.status !== "accepted" ? '<option value="return"' + (loan.status === "borrowed" ? " selected" : "") + '>Return</option>' : '') + '</select></label><button class="btn">Upload photo</button></form>' : '';
     const photoList = photos.length ? '<div class="act-photos">' + photos.map(photo => '<figure><img src="' + e(photo.url || photo.photo) + '" alt="' + e(photo.stage) + ' condition photo" loading="lazy"><figcaption>' + e(photo.stage === "return" ? "Return" : "Handover") + '</figcaption></figure>').join("") + '</div>' : '';
     const reviewForm = loan.status === "returned" && !ratings.some(rating => rating.reviewerId === mine) ? '<details><summary>Leave a review</summary><form class="act-form" data-form="rate" data-id="' + e(loan.id) + '"><label>Rating<select name="score"><option value="5">5 stars</option><option value="4">4 stars</option><option value="3">3 stars</option><option value="2">2 stars</option><option value="1">1 star</option></select></label><label>Comment<textarea name="comment" maxlength="500"></textarea></label><button class="btn">Submit review</button></form></details>' : '';
     const reportForm = loan.disputeState !== "open" ? '<details><summary>Report a problem</summary><form class="act-form" data-form="report" data-id="' + e(loan.id) + '"><label>What happened?<textarea name="reason" required maxlength="1000"></textarea></label><button class="btn">Submit report</button></form></details>' : '';
@@ -127,7 +127,7 @@
     const initials = profile.name.trim().split(/\s+/).slice(0,2).map(word => word[0]).join("").toUpperCase();
     const avatar = profile.avatar ? '<img class="act-avatar" src="' + e(profile.avatar) + '" alt="">' : '<span class="act-avatar" aria-hidden="true">' + e(initials) + '</span>';
     const fields = [["name","Display name"],["usn","USN"],["branch","Branch"],["year","Year"],["residence","Residence"]].map(([key,text]) => '<label>' + e(text) + '<input name="' + key + '" value="' + e(profile[key]) + '" maxlength="80"' + (key === "name" ? " required" : "") + (key === "usn" ? ' placeholder="1RV24CS001" maxlength="12"' : '') + '></label>').join("");
-    const form = '<form class="act-form" data-form="update-profile"><div class="act-fields">' + fields + '</div><label>Bio<textarea name="bio" maxlength="1000">' + e(profile.bio) + '</textarea></label><label>Profile photo<input type="file" name="avatar" accept="image/jpeg,image/png,image/webp"></label><div class="act-actions"><button class="btn btn-primary">Save profile</button><button class="btn" type="button" data-edit-profile>Cancel</button></div></form>';
+    const form = '<form class="act-form" data-form="update-profile"><div class="act-fields">' + fields + '</div><label>Bio<textarea name="bio" maxlength="1000">' + e(profile.bio) + '</textarea></label><label>Profile photo<input type="file" name="avatar" accept="image/*"></label><div class="act-actions"><button class="btn btn-primary">Save profile</button><button class="btn" type="button" data-edit-profile>Cancel</button></div></form>';
     return '<div class="act-stack"><article class="card act-card"><div class="act-card-top"><div class="act-profile">' + avatar + '<div><h3>' + e(profile.name) + '</h3><p>' + e([profile.branch,profile.year,profile.residence].filter(Boolean).join(" · ")) + '</p><p>' + (profile.verified ? '<span class="act-badge act-badge--accepted">Verified</span> ' : '') + (average !== null ? '★ ' + e(average) + ' · ' + e(count) + (Number(count) === 1 ? ' review' : ' reviews') : 'No reviews yet') + '</p><p>' + e(profile.points ?? "") + (profile.points !== undefined ? ' trust points · ' : '') + record(profile.record) + '</p>' + (own && !profile.usn ? '<p class="act-attention">Add your USN (Edit profile) before you borrow.</p>' : '') + '</div></div>' + (own && !editProfile ? '<button class="btn" type="button" data-edit-profile>Edit profile</button>' : '') + (own ? button("logout","session","","Sign out") : "") + '</div>' + (own && editProfile ? form : profile.bio ? '<p>' + e(profile.bio) + '</p>' : '') + '</article>' + (own && state.trust ? trustCard(state.trust) : '') + '<article class="card act-card"><h3>Listed items</h3>' + (listings.map(row => '<div class="act-offer"><div>' + link("item","id",row.id,row.title) + '<p>' + e(row.condition) + '</p></div>' + badge(row.status) + '</div>').join("") || empty("No items listed.")) + '</article><article class="card act-card"><h3>Reviews</h3>' + (reviews.map(row => '<div class="act-offer"><div><strong>★ ' + e(row.score) + ' · ' + e(name(state,row.reviewerId)) + '</strong><p>' + e(row.comment) + '</p></div><span>' + e(day(row.createdAt)) + '</span></div>').join("") || empty("No written reviews to show.")) + '</article></div>';
   }
   function trustCard(trust) {
@@ -154,15 +154,6 @@
     const rows = categories ? state.categories : state.spots;
     const form = (row) => '<form class="act-form act-inline" data-form="' + (row ? "update-" : "create-") + kind + '" data-id="' + e(row?.id) + '"><label>Name<input name="name" value="' + e(row?.name) + '" maxlength="100" required></label>' + (categories ? '' : '<label>Description<input name="description" value="' + e(row?.description) + '" maxlength="500" required></label>') + '<button class="btn' + (row ? '' : ' btn-primary') + '">' + (row ? "Save" : "Add " + title) + '</button></form>';
     return tabsMarkup + '<div class="act-stack"><article class="card act-card"><h3>Add ' + title + '</h3>' + form() + '</article>' + ((rows || []).map(row => '<article class="card act-card">' + form(row) + '</article>').join("")) + '</div>';
-  }
-
-  function asDataUrl(file) {
-    return new Promise((resolve,reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error("Couldn’t read the selected image."));
-      reader.readAsDataURL(file);
-    });
   }
 
   function render(view,root,state) {
@@ -232,8 +223,7 @@
         for (const [field,value] of new FormData(form)) {
           if (value instanceof File) {
             if (value.size) {
-              if (!["image/jpeg","image/png","image/webp"].includes(value.type) || value.size > 2 * 1024 * 1024) throw new Error("Select a JPEG, PNG, or WebP image up to 2 MB.");
-              payload[field] = await asDataUrl(value);
+              payload[field] = await $().shrinkImage(value);
             } else if (field === "avatar") {
               payload[field] = state.user.avatar || "";
             }
