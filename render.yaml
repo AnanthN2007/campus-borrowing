@@ -20,7 +20,9 @@ services:
         sync: false
       - key: CAMPUS_PUBLIC_ORIGIN
         sync: false
-      - key: GOOGLE_CLIENT_ID
+      - key: MAIL_WEBHOOK_URL
+        sync: false
+      - key: MAIL_WEBHOOK_SECRET
         sync: false
       - key: TURSO_DATABASE_URL
         sync: false

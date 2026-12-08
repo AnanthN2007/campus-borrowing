@@ -6,7 +6,7 @@ Borrowed runs on three free services. None needs a payment card.
 | --- | --- | --- |
 | Web server | Render (free web service) | Runs `python server.py` from this repository. |
 | Database | Turso (free plan) | SQLite in the cloud. Render's free disk is wiped on every restart, so data can't live there. |
-| Sign-in | Google Identity Services | "Sign in with Google", limited to `@rvce.edu.in` accounts. No email sending needed. |
+| Sign-in email | Google Apps Script on your Gmail | Sends one-time sign-in codes to `@rvce.edu.in` addresses. Render's free tier blocks SMTP, so the server calls this script over HTTPS. |
 | Keep-awake | cron-job.org or UptimeRobot | Render's free tier sleeps after 15 idle minutes. A ping every 10 minutes keeps it awake. |
 
 ## 1. Turso database
@@ -25,16 +25,20 @@ The app creates its tables on first start.
    - `CAMPUS_ADMIN_EMAIL`: the moderator's `@rvce.edu.in` address. That account becomes an admin when it first signs in.
    - `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`: from step 1.
    - `CAMPUS_PUBLIC_ORIGIN`: the service URL, such as `https://campus-borrowing.onrender.com`. If you don't know it yet, deploy once, copy the URL from the Render dashboard, then set it.
-   - `GOOGLE_CLIENT_ID`: from step 3.
+   - `MAIL_WEBHOOK_URL`, `MAIL_WEBHOOK_SECRET`: from step 3.
 
-## 3. Google sign-in
+## 3. Sign-in codes by email
 
-1. Open the [Google Cloud console](https://console.cloud.google.com/) and create a project (a personal Google account is fine).
-2. **APIs & Services → OAuth consent screen**: choose *External*, fill in the app name and your email, and publish the app. Sign-in only asks for name and email, so no review is needed.
-3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: choose *Web application*, and add the Render URL (for example `https://campus-borrowing.onrender.com`) under **Authorized JavaScript origins**.
-4. Copy the client ID into Render as `GOOGLE_CLIENT_ID`.
+Students sign in with a one-time code sent to their `@rvce.edu.in` address. Render's free tier blocks outgoing SMTP, so the codes go out through a small Google Apps Script that sends from your Gmail. It's free, and allows about 100 emails a day on a personal account.
 
-The server checks every Google sign-in token and only accepts verified accounts from the `rvce.edu.in` Google Workspace domain.
+1. Open [script.google.com](https://script.google.com), create a new project, and paste in `mail_webhook.gs` from this repository.
+2. Change `SECRET` to a long random phrase of your own. Keep it private.
+3. Choose **Deploy → New deployment → Web app**. Set *Execute as* to **Me** and *Who has access* to **Anyone**, then deploy. Approve the permission to send email. If Google warns that the app isn't verified, choose *Advanced → Go to project*. It's your own script.
+4. In Render, set `MAIL_WEBHOOK_URL` to the web app URL (it ends in `/exec`) and `MAIL_WEBHOOK_SECRET` to the same phrase.
+
+The script only sends to `@rvce.edu.in` addresses, and the server only issues codes for that domain.
+
+Optional: the server also supports "Sign in with Google" (`GOOGLE_CLIENT_ID`) on a custom domain, and plain SMTP (`SMTP_*`) on hosts that allow it.
 
 ## 4. Keep it awake
 

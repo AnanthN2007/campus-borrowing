@@ -251,5 +251,69 @@ class ServerOverTurso(unittest.TestCase):
                 fake.stop()
 
 
+class MailHookSignIn(unittest.TestCase):
+    """Sends a sign-in code through a stand-in mail hook and signs in with it."""
+
+    def test_otp_through_mail_hook(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        sent = []
+
+        class Hook(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                ok = data["secret"] == "hook-secret"
+                if ok:
+                    sent.append(data)
+                body = json.dumps({"ok": ok}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        hook = ThreadingHTTPServer(("127.0.0.1", 0), Hook)
+        threading.Thread(target=hook.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as tmp:
+            port = free_port()
+            env = dict(os.environ, CAMPUS_PORT=str(port), CAMPUS_DB=os.path.join(tmp, "db.sqlite3"),
+                       MAIL_WEBHOOK_URL=f"http://127.0.0.1:{hook.server_port}/exec",
+                       MAIL_WEBHOOK_SECRET="hook-secret", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+            env.pop("TURSO_DATABASE_URL", None)
+            process = subprocess.Popen([sys.executable, str(ROOT / "server.py")], env=env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for _ in range(100):
+                    try:
+                        if urllib.request.urlopen(base + "/healthz").read() == b"ok":
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+
+                def post(action, **data):
+                    request = urllib.request.Request(base + "/api/action", json.dumps({"action": action, **data}).encode(),
+                                                     {"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request) as response:
+                        return json.loads(response.read()), response.headers.get("Set-Cookie")
+
+                state, _ = post("request-otp", email="new.cs24@rvce.edu.in")
+                self.assertTrue(state["config"]["otpAvailable"])
+                codes = [mail for mail in sent if "sign-in code" in mail["subject"]]
+                self.assertEqual(codes[0]["to"], "new.cs24@rvce.edu.in")
+                code = codes[0]["body"].split("code is ")[1][:6]
+                state, cookie = post("verify-otp", email="new.cs24@rvce.edu.in", code=code, name="New Student")
+                self.assertEqual(state["user"]["name"], "New Student")
+                self.assertEqual(state["user"]["points"], 100)
+                self.assertIn("campus_session=", cookie)
+            finally:
+                process.terminate()
+                process.wait(10)
+                hook.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

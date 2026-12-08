@@ -42,6 +42,10 @@ SMTP_MODE = os.getenv("SMTP_MODE", "starttls").lower()
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER)
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+# Render's free tier blocks outbound SMTP, so mail can go through an HTTPS hook
+# instead, such as the Google Apps Script in mail_webhook.gs.
+MAIL_WEBHOOK_URL = os.getenv("MAIL_WEBHOOK_URL", "").strip()
+MAIL_WEBHOOK_SECRET = os.getenv("MAIL_WEBHOOK_SECRET", "")
 GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
 COOKIE = "campus_session"
 PHOTO_LIMIT = 2 * 1024 * 1024
@@ -60,7 +64,7 @@ def is_loopback(address):
 
 DEMO = is_loopback(HOST) and not PUBLIC_ORIGIN and os.getenv("CAMPUS_DEMO", "1") == "1"
 DB_PATH = Path(os.getenv("CAMPUS_DB", ROOT / ".campus" / ("demo.sqlite3" if DEMO else "production.sqlite3")))
-CONFIG = {"demo": DEMO, "collegeDomain": DOMAIN, "otpAvailable": bool(SMTP_HOST and SMTP_FROM),
+CONFIG = {"demo": DEMO, "collegeDomain": DOMAIN, "otpAvailable": bool((SMTP_HOST and SMTP_FROM) or MAIL_WEBHOOK_URL),
           "googleClientId": GOOGLE_CLIENT_ID}
 
 
@@ -70,9 +74,24 @@ class RequestError(ValueError):
         self.status = status
 
 
+def send_email_by_webhook(email, subject, body):
+    payload = json.dumps({"secret": MAIL_WEBHOOK_SECRET, "to": email, "subject": subject, "body": body}).encode()
+    request = urllib.request.Request(MAIL_WEBHOOK_URL, payload, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        text = response.read().decode("utf-8", "replace")
+    try:
+        result = json.loads(text)
+    except ValueError:
+        result = {}
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise OSError(f"The mail hook refused the message: {str(result.get('error', 'unexpected reply'))[:80]}")
+
+
 def send_email(email, subject, body):
     if not CONFIG["otpAvailable"]:
         raise RequestError("College email verification is unavailable. Email delivery is not configured.", 503)
+    if MAIL_WEBHOOK_URL:
+        return send_email_by_webhook(email, subject, body)
     message = EmailMessage()
     message["From"] = SMTP_FROM
     message["To"] = email
@@ -598,7 +617,9 @@ def main():
     if SMTP_MODE not in ("starttls", "ssl", "plain"):
         raise SystemExit("SMTP_MODE must be starttls, ssl, or plain.")
     if not DEMO and not (GOOGLE_CLIENT_ID or CONFIG["otpAvailable"]):
-        print("Warning: neither GOOGLE_CLIENT_ID nor SMTP is set, so nobody can sign in.", flush=True)
+        print("Warning: set GOOGLE_CLIENT_ID, MAIL_WEBHOOK_URL or SMTP, or nobody can sign in.", flush=True)
+    if MAIL_WEBHOOK_URL and not MAIL_WEBHOOK_SECRET:
+        raise SystemExit("Set MAIL_WEBHOOK_SECRET to the secret in the mail hook script.")
     if not DEMO and not CONFIGURED_DOMAIN:
         raise SystemExit("Set CAMPUS_DOMAIN to the college-approved email domain for production.")
     if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", DOMAIN):
