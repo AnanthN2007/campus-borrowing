@@ -14,6 +14,10 @@ import smtplib
 import sqlite3
 import ssl
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import closing
 from datetime import timedelta
 from email.message import EmailMessage
@@ -28,7 +32,7 @@ import workflows
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 HOST = os.getenv("CAMPUS_HOST", "127.0.0.1")
-PORT = int(os.getenv("CAMPUS_PORT", "8000"))
+PORT = int(os.getenv("CAMPUS_PORT") or os.getenv("PORT") or "8000")
 CONFIGURED_DOMAIN = os.getenv("CAMPUS_DOMAIN", "").strip().lower().lstrip("@")
 DOMAIN = CONFIGURED_DOMAIN or "rvce.edu.in"
 ADMIN_EMAIL = os.getenv("CAMPUS_ADMIN_EMAIL", "").strip().lower()
@@ -37,6 +41,8 @@ SMTP_HOST = os.getenv("SMTP_HOST", "")
 SMTP_MODE = os.getenv("SMTP_MODE", "starttls").lower()
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER)
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
 COOKIE = "campus_session"
 PHOTO_LIMIT = 2 * 1024 * 1024
 MAX_BODY = 15 * 1024 * 1024
@@ -54,7 +60,8 @@ def is_loopback(address):
 
 DEMO = is_loopback(HOST) and not PUBLIC_ORIGIN and os.getenv("CAMPUS_DEMO", "1") == "1"
 DB_PATH = Path(os.getenv("CAMPUS_DB", ROOT / ".campus" / ("demo.sqlite3" if DEMO else "production.sqlite3")))
-CONFIG = {"demo": DEMO, "collegeDomain": DOMAIN, "otpAvailable": bool(SMTP_HOST and SMTP_FROM)}
+CONFIG = {"demo": DEMO, "collegeDomain": DOMAIN, "otpAvailable": bool(SMTP_HOST and SMTP_FROM),
+          "googleClientId": GOOGLE_CLIENT_ID}
 
 
 class RequestError(ValueError):
@@ -157,18 +164,49 @@ def verify_otp(db, data):
         db.execute("UPDATE otp SET attempts=attempts+1 WHERE email=?", (email,))
         return None
     db.execute("DELETE FROM otp WHERE email=?", (email,))
-    user = db.execute("SELECT id,verified FROM users WHERE email=?", (email,)).fetchone()
+    name = text_field(data, "name", 80, required=False)
+    profile = [text_field(data, key, 80, required=False) for key in ("branch", "year", "residence")]
+    return find_or_create_user(db, email, name, profile)
+
+
+def find_or_create_user(db, email, name="", profile=("", "", "")):
+    user = db.execute("SELECT id,role FROM users WHERE email=?", (email,)).fetchone()
     if user:
+        if email == ADMIN_EMAIL and user["role"] != "admin":
+            db.execute("UPDATE users SET role='admin' WHERE id=?", (user["id"],))
         return user["id"]
-    name = text_field(data, "name", 80, required=False) or email.split("@")[0]
     user_id = secrets.token_hex(12)
     role = "admin" if email == ADMIN_EMAIL else "member"
-    profile = [text_field(data, key, 80, required=False) for key in ("branch", "year", "residence")]
     db.execute(
         "INSERT INTO users (id,name,email,role,verified,createdAt,branch,year,residence) VALUES (?,?,?,?,1,?,?,?,?)",
-        (user_id, name, email, role, store.stamp(), *profile),
+        (user_id, (name or email.split("@")[0])[:80], email, role, store.stamp(), *profile),
     )
     return user_id
+
+
+def verify_google_credential(data):
+    """Check a Google sign-in token and return the college email and name it vouches for."""
+    if not GOOGLE_CLIENT_ID:
+        raise RequestError("Google sign-in is not configured.", 503)
+    credential = data.get("credential")
+    if not isinstance(credential, str) or not 20 < len(credential) < 8192:
+        raise RequestError("The Google sign-in response was invalid.")
+    url = "https://oauth2.googleapis.com/tokeninfo?" + urllib.parse.urlencode({"id_token": credential})
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            claims = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        raise RequestError("Google could not confirm this sign-in. Please try again.", 401) from error
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise RequestError("Google sign-in is unreachable right now. Please try again.", 503) from error
+    email = str(claims.get("email", "")).lower()
+    if (claims.get("aud") != GOOGLE_CLIENT_ID or claims.get("iss") not in GOOGLE_ISSUERS
+            or str(claims.get("email_verified")).lower() != "true"
+            or int(claims.get("exp", 0)) < time.time()):
+        raise RequestError("Google could not confirm this sign-in. Please try again.", 401)
+    if claims.get("hd") != DOMAIN or not email.endswith("@" + DOMAIN):
+        raise RequestError(f"Sign in with your @{DOMAIN} college Google account.", 403)
+    return email, str(claims.get("name", ""))[:80]
 
 
 def save_photo(db, value, private=False):
@@ -228,6 +266,12 @@ def listing_action(db, user, action, data):
         raise RequestError("Enter a whole-number loan duration.")
     if not 1 <= max_days <= 90:
         raise RequestError("Choose a loan duration between 1 and 90 days.")
+    deposit = payload.get("depositPoints", 10)
+    if isinstance(deposit, bool) or not isinstance(deposit, (int, str)) or not str(deposit).strip().isdigit():
+        raise RequestError(f"Enter a deposit of 0 to {workflows.MAX_DEPOSIT} trust points.")
+    deposit = int(deposit)
+    if not 0 <= deposit <= workflows.MAX_DEPOSIT:
+        raise RequestError(f"Enter a deposit of 0 to {workflows.MAX_DEPOSIT} trust points.")
     category_id = text_field(payload, "categoryId", 64)
     spot_id = text_field(payload, "spotId", 64)
     if not db.execute("SELECT 1 FROM categories WHERE id=?", (category_id,)).fetchone():
@@ -241,16 +285,17 @@ def listing_action(db, user, action, data):
     if old:
         db.execute(
             """UPDATE listings SET title=?,description=?,maxDays=?,categoryId=?,spotId=?,
-            condition=?,photos=?,updatedAt=? WHERE id=?""",
-            (title, description, max_days, category_id, spot_id, condition, encoded_photos, store.stamp(), listing_id),
+            condition=?,photos=?,depositPoints=?,updatedAt=? WHERE id=?""",
+            (title, description, max_days, category_id, spot_id, condition, encoded_photos, deposit,
+             store.stamp(), listing_id),
         )
     else:
         db.execute(
             """INSERT INTO listings
-            (id,ownerId,title,description,maxDays,categoryId,spotId,condition,photos,createdAt,updatedAt)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (id,ownerId,title,description,maxDays,categoryId,spotId,condition,photos,depositPoints,createdAt,updatedAt)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (listing_id, user["id"], title, description, max_days, category_id,
-             spot_id, condition, encoded_photos, store.stamp(), store.stamp()),
+             spot_id, condition, encoded_photos, deposit, store.stamp(), store.stamp()),
         )
     return {"id": listing_id}
 
@@ -301,9 +346,14 @@ def member_action(db, user, action, data):
         current = user | data
         fields = [text_field(current, key, 80, required=key == "name") for key in ("name", "branch", "year", "residence")]
         bio = text_field(current, "bio", 1000, required=False)
+        usn = re.sub(r"\s+", "", text_field(current, "usn", 20, required=False) or "").upper()
+        if usn and not re.fullmatch(r"[0-9A-Z]{8,12}", usn):
+            raise RequestError("Enter your USN as printed on your college ID, such as 1RV24CS001.")
+        if usn and db.execute("SELECT 1 FROM users WHERE usn=? AND id!=?", (usn, user["id"])).fetchone():
+            raise RequestError("That USN is already linked to another account. Contact a moderator if it is yours.")
         avatar = save_photo(db, current["avatar"]) if current["avatar"] else ""
-        db.execute("UPDATE users SET name=?,branch=?,year=?,residence=?,bio=?,avatar=? WHERE id=?",
-                   (*fields, bio, avatar, user["id"]))
+        db.execute("UPDATE users SET name=?,branch=?,year=?,residence=?,bio=?,avatar=?,usn=? WHERE id=?",
+                   (*fields, bio, avatar, usn, user["id"]))
         return {"id": user["id"]}
     if action in ("set-user-status", "set-user-verification", "create-category", "update-category",
                   "create-spot", "update-spot"):
@@ -374,12 +424,19 @@ class Handler(BaseHTTPRequestHandler):
         if user and not eligible:
             state["user"] = store.public_user(user, user)
         state.update(workflows.state(db, eligible))
+        records = state.pop("records", {})
+        for row in state.get("users", []):
+            row["record"] = records.get(row["id"], {"onTime": 0, "late": 0, "lost": 0})
+        if state.get("user"):
+            state["user"]["record"] = records.get(state["user"]["id"], {"onTime": 0, "late": 0, "lost": 0})
         return state
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
+        if self.path == "/healthz":
+            return self.health()
         if not self.allowed_host():
             return self.send_json({"error": "Invalid request host."}, 403)
         try:
@@ -408,6 +465,20 @@ class Handler(BaseHTTPRequestHandler):
         if mime.startswith("text/"):
             mime += "; charset=utf-8"
         self.send_bytes(target.read_bytes(), mime)
+
+    def health(self):
+        """A cheap check for uptime pingers. It also confirms the database answers."""
+        try:
+            with closing(store.connect(DB_PATH)) as db:
+                db.execute("SELECT 1").fetchone()
+        except Exception as error:
+            self.log_error("Health check failed: %s", type(error).__name__)
+            return self.send_bytes(b"database unavailable", "text/plain; charset=utf-8", 503)
+        self.send_bytes(b"ok", "text/plain; charset=utf-8")
+
+    def log_message(self, format, *args):
+        if self.path != "/healthz":
+            super().log_message(format, *args)
 
     def serve_media(self, path, media_id):
         with closing(store.connect(DB_PATH)) as db:
@@ -464,6 +535,7 @@ class Handler(BaseHTTPRequestHandler):
         action = data["action"]
         previous_token = self.read_token()
         token, result, delivery, invalid = None, {}, None, False
+        google = verify_google_credential(data) if action == "google-login" else None
         with closing(store.connect(DB_PATH)) as db:
             db.execute("BEGIN IMMEDIATE")
             with db:
@@ -485,6 +557,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise RequestError("College email verification is unavailable. Email delivery is not configured.", 503)
                     delivery = prepare_otp(db, data)
                     result = {"sent": True}
+                elif action == "google-login":
+                    email, name = google
+                    token = start_session(db, find_or_create_user(db, email, name), previous_token)
                 elif action == "verify-otp":
                     user_id = verify_otp(db, data)
                     invalid = user_id is None
@@ -522,6 +597,8 @@ def run_reminders(stop):
 def main():
     if SMTP_MODE not in ("starttls", "ssl", "plain"):
         raise SystemExit("SMTP_MODE must be starttls, ssl, or plain.")
+    if not DEMO and not (GOOGLE_CLIENT_ID or CONFIG["otpAvailable"]):
+        print("Warning: neither GOOGLE_CLIENT_ID nor SMTP is set, so nobody can sign in.", flush=True)
     if not DEMO and not CONFIGURED_DOMAIN:
         raise SystemExit("Set CAMPUS_DOMAIN to the college-approved email domain for production.")
     if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", DOMAIN):

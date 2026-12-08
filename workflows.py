@@ -8,6 +8,15 @@ from uuid import uuid4
 
 LOGGER = logging.getLogger(__name__)
 
+# Trust points stand in for a security deposit. They cannot be bought or cashed.
+START_POINTS = 100
+MAX_DEPOSIT = 50
+LATE_PENALTY_PER_DAY = 5
+ON_TIME_BONUS = 5
+LENDER_BONUS = 2
+BASE_LOAN_LIMIT = 2
+MAX_LOAN_LIMIT = 5
+
 
 def init_db(db):
     db.executescript("""
@@ -29,7 +38,9 @@ def init_db(db):
             borrowerId TEXT NOT NULL, wantedId TEXT REFERENCES wanted(id),
             offerId TEXT REFERENCES offers(id), startDate TEXT NOT NULL, dueDate TEXT NOT NULL,
             pickupPoint TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL,
-            createdAt TEXT NOT NULL, acceptedAt TEXT, handedAt TEXT, returnedAt TEXT
+            createdAt TEXT NOT NULL, acceptedAt TEXT, handedAt TEXT, returnedAt TEXT,
+            depositPoints INTEGER NOT NULL DEFAULT 0, depositStatus TEXT NOT NULL DEFAULT 'none',
+            depositRefunded INTEGER NOT NULL DEFAULT 0
         );
         CREATE UNIQUE INDEX IF NOT EXISTS one_active_loan
             ON loans(itemId) WHERE status IN ('accepted','borrowed');
@@ -60,7 +71,17 @@ def init_db(db):
         );
         CREATE INDEX IF NOT EXISTS workflow_notification_inbox
             ON workflow_notifications(userId,createdAt);
+        CREATE TABLE IF NOT EXISTS points_ledger (
+            id TEXT PRIMARY KEY, userId TEXT NOT NULL, delta INTEGER NOT NULL,
+            reason TEXT NOT NULL, loanId TEXT, createdAt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS points_ledger_user ON points_ledger(userId,createdAt);
     """)
+    for column, definition in (("depositPoints", "INTEGER NOT NULL DEFAULT 0"),
+                               ("depositStatus", "TEXT NOT NULL DEFAULT 'none'"),
+                               ("depositRefunded", "INTEGER NOT NULL DEFAULT 0")):
+        if column not in {row[1] for row in db.execute("PRAGMA table_info(loans)")}:
+            db.execute(f"ALTER TABLE loans ADD COLUMN {column} {definition}")
 
 
 def now():
@@ -152,31 +173,146 @@ def due_state(loan):
     return "due_soon" if remaining <= 2 else "scheduled"
 
 
+def returned_late(loan):
+    """Whole days past the due date, judged by the campus (IST) calendar."""
+    if not loan.get("returnedAt"):
+        return 0
+    returned = datetime.fromisoformat(loan["returnedAt"]).astimezone(timezone(timedelta(hours=5, minutes=30))).date()
+    return max(0, (returned - date.fromisoformat(loan["dueDate"])).days)
+
+
+def track_records(db):
+    """On-time and late returns for every borrower, keyed by user id."""
+    records = {}
+    for loan in rows(db, "SELECT borrowerId,dueDate,returnedAt,status FROM loans WHERE status IN ('returned','lost')"):
+        record = records.setdefault(loan["borrowerId"], {"onTime": 0, "late": 0, "lost": 0})
+        if loan["status"] == "lost":
+            record["lost"] += 1
+        elif returned_late(loan):
+            record["late"] += 1
+        else:
+            record["onTime"] += 1
+    return records
+
+
+def loan_limit(record):
+    return min(MAX_LOAN_LIMIT, BASE_LOAN_LIMIT + (record or {}).get("onTime", 0) // 3)
+
+
+def adjust_points(db, user_id, delta, reason, loan_id=None):
+    if not delta:
+        return
+    db.execute("UPDATE users SET points=points+? WHERE id=?", (delta, user_id))
+    put(db, "points_ledger", userId=user_id, delta=delta, reason=reason, loanId=loan_id)
+
+
+def borrower_status(db, user_id):
+    user = one(db, "SELECT id,points,usn FROM users WHERE id=?", user_id) or {}
+    record = track_records(db).get(user_id, {"onTime": 0, "late": 0, "lost": 0})
+    overdue = rows(db, """SELECT id FROM loans WHERE borrowerId=? AND status='borrowed' AND dueDate<?""",
+                   user_id, campus_today().isoformat())
+    active = one(db, "SELECT COUNT(*) AS count FROM loans WHERE borrowerId=? AND status IN ('accepted','borrowed')",
+                 user_id)["count"]
+    return {"points": user.get("points", 0), "usn": user.get("usn") or "", "record": record,
+            "limit": loan_limit(record), "active": active, "overdue": len(overdue)}
+
+
+def check_borrower(db, user_id, deposit, own=True):
+    """Apply the overdue block, the loan limit and the deposit to a borrower."""
+    status = borrower_status(db, user_id)
+    you = "You" if own else "The borrower"
+    your = "your" if own else "their"
+    if not status["usn"]:
+        raise ValueError("Add your USN to your profile before borrowing." if own
+                         else "The borrower must add their USN before this loan can go ahead.")
+    if status["overdue"]:
+        raise ValueError(f"{you} must return {your} overdue item before borrowing anything else.")
+    if status["active"] >= status["limit"]:
+        raise ValueError(f"{you} can have {status['limit']} items on loan at a time. "
+                         "Returning items on time raises the limit.")
+    if status["points"] < deposit:
+        raise ValueError(f"This item needs a {deposit}-point deposit and {your} balance is {status['points']} points.")
+    return status
+
+
+def hold_deposit(db, loan, item, check=True):
+    deposit = int(item.get("depositPoints") or 0)
+    if check:
+        check_borrower(db, loan["borrowerId"], deposit, own=False)
+    db.execute("UPDATE loans SET depositPoints=?,depositStatus=? WHERE id=?",
+               (deposit, "held" if deposit else "none", loan["id"]))
+    adjust_points(db, loan["borrowerId"], -deposit, f"Deposit held for {item['title']}", loan["id"])
+
+
+def settle_deposit(db, loan, item, forfeit, reason):
+    """Return the held deposit, less a forfeit that goes to the lender."""
+    held = int(loan.get("depositPoints") or 0) if loan.get("depositStatus") == "held" else 0
+    forfeit = max(0, min(int(forfeit), held))
+    refund = held - forfeit
+    adjust_points(db, loan["borrowerId"], refund, f"Deposit returned for {item['title']}", loan["id"])
+    adjust_points(db, loan["lenderId"], forfeit, f"{reason} for {item['title']}", loan["id"])
+    status = "none" if not held else "refunded" if not forfeit else "forfeited" if not refund else "partial"
+    db.execute("UPDATE loans SET depositStatus=?,depositRefunded=? WHERE id=?", (status, refund, loan["id"]))
+    return refund, forfeit
+
+
+def by_loan(db, table, loan_ids, columns="*"):
+    grouped = {loan_id: [] for loan_id in loan_ids}
+    for start in range(0, len(loan_ids), 200):
+        chunk = loan_ids[start:start + 200]
+        marks = ",".join("?" for _ in chunk)
+        for row in rows(db, f"SELECT {columns} FROM {table} WHERE loanId IN ({marks}) ORDER BY createdAt", *chunk):
+            grouped[row["loanId"]].append(row)
+    return grouped
+
+
 def state(db, user):
     uid = user["id"] if user else None
     wanted = rows(db, "SELECT * FROM wanted WHERE status='open' OR requesterId=? ORDER BY createdAt DESC", uid)
     for request in wanted:
         request["urgent"] = bool(request["urgent"])
     if not user:
-        return dict(wanted=wanted, offers=[], loans=[], notifications=[], reports=[], ratings=[])
+        return dict(wanted=wanted, offers=[], loans=[], notifications=[], reports=[], ratings=[],
+                    trust=None, records={})
     offers = rows(db, "SELECT * FROM offers WHERE borrowerId=? OR lenderId=? ORDER BY createdAt DESC", uid, uid)
     loans = rows(db, "SELECT * FROM loans WHERE borrowerId=? OR lenderId=? ORDER BY createdAt DESC", uid, uid)
+    loan_ids = [loan["id"] for loan in loans]
+    related = {key: by_loan(db, table, loan_ids) for key, table in
+               (("photos", "loan_photos"), ("messages", "loan_messages"), ("ratings", "loan_ratings"))}
+    report_rows = by_loan(db, "workflow_reports", loan_ids, "loanId,status,createdAt")
+    records = track_records(db)
+    usns = {row["id"]: row["usn"] for row in rows(db, "SELECT id,usn FROM users")}
     for loan in loans:
-        for key, table in (("photos", "loan_photos"), ("messages", "loan_messages"), ("ratings", "loan_ratings")):
-            loan[key] = rows(db, f"SELECT * FROM {table} WHERE loanId=? ORDER BY createdAt", loan["id"])
+        for key in related:
+            loan[key] = related[key][loan["id"]]
         loan["dueState"] = due_state(loan)
-        reports = rows(db, "SELECT status FROM workflow_reports WHERE loanId=?", loan["id"])
+        loan["lateDays"] = returned_late(loan)
+        reports = report_rows[loan["id"]]
         loan["disputeState"] = "open" if any(report["status"] == "open" for report in reports) else ("resolved" if reports else "none")
+        other = loan["lenderId"] if loan["borrowerId"] == uid else loan["borrowerId"]
+        if loan["status"] in ("accepted", "borrowed", "returned", "lost") or loan["lenderId"] == uid:
+            loan["otherUsn"] = usns.get(other, "")
+        loan["borrowerRecord"] = records.get(loan["borrowerId"], {"onTime": 0, "late": 0, "lost": 0})
     notifications = rows(db, """SELECT id,userId,kind,message,loanId,readAt,createdAt
         FROM workflow_notifications WHERE userId=? ORDER BY createdAt DESC""", uid)
     if user.get("role") == "admin":
         reports = rows(db, "SELECT * FROM workflow_reports ORDER BY status='open' DESC,createdAt DESC")
     else:
         reports = rows(db, "SELECT * FROM workflow_reports WHERE reporterId=? ORDER BY createdAt DESC", uid)
+    if user.get("role") == "admin":
+        report_loans = {loan["id"]: loan for loan in rows(db, """SELECT id,lenderId,borrowerId,status,depositPoints,
+            depositStatus FROM loans WHERE id IN (SELECT loanId FROM workflow_reports WHERE loanId IS NOT NULL)""")}
+        for report in reports:
+            report["loan"] = report_loans.get(report["loanId"])
     ratings = rows(db, """SELECT revieweeId, ROUND(AVG(score), 2) AS averageRating,
         COUNT(*) AS ratingCount FROM loan_ratings GROUP BY revieweeId""")
+    trust = borrower_status(db, uid)
+    trust.pop("usn", None)
+    trust.update(startPoints=START_POINTS, maxDeposit=MAX_DEPOSIT, latePenalty=LATE_PENALTY_PER_DAY,
+                 onTimeBonus=ON_TIME_BONUS, lenderBonus=LENDER_BONUS,
+                 ledger=rows(db, "SELECT * FROM points_ledger WHERE userId=? ORDER BY createdAt DESC LIMIT 30", uid))
     return dict(wanted=wanted, offers=offers, loans=loans, notifications=notifications,
-                reports=reports, ratings=ratings)
+                reports=reports, ratings=ratings, trust=trust, records=records)
 
 
 def loan_members(loan, uid):
@@ -260,11 +396,13 @@ def wanted_action(db, user, data, name):
         if wanted["status"] != "open" or wanted["dueDate"] < campus_today().isoformat():
             raise ValueError("This wanted request has closed or expired.")
         check_length(item, wanted["startDate"], wanted["dueDate"])
+        check_borrower(db, uid, int(item.get("depositPoints") or 0))
         reserve(db, item["id"])
         result["loanId"] = put(db, "loans", itemId=item["id"], lenderId=offer["lenderId"], borrowerId=uid,
                                wantedId=wanted["id"], offerId=offer["id"], startDate=wanted["startDate"],
                                dueDate=wanted["dueDate"], pickupPoint=wanted["pickupPoint"] or item["spotId"] or "",
                                message=offer["message"], status="accepted", acceptedAt=now())
+        hold_deposit(db, entity(db, "loans", result["loanId"], "Loan"), item, check=False)
         db.execute("UPDATE wanted SET status='matched' WHERE id=?", (wanted["id"],))
         other_offers = rows(db, "SELECT lenderId FROM offers WHERE wantedId=? AND status='pending'", wanted["id"])
         db.execute("UPDATE offers SET status='declined' WHERE wantedId=? AND status='pending'", (wanted["id"],))
@@ -287,6 +425,7 @@ def request_loan(db, user, data):
     check_length(item, start, due)
     if one(db, "SELECT id FROM loans WHERE itemId=? AND borrowerId=? AND status='pending'", item["id"], user["id"]):
         raise ValueError("You already have a pending request for this item.")
+    check_borrower(db, user["id"], int(item.get("depositPoints") or 0))
     loan_id = put(db, "loans", itemId=item["id"], lenderId=item["ownerId"], borrowerId=user["id"],
                   startDate=start, dueDate=due, pickupPoint=pickup_point(db, data, item["spotId"]),
                   message=clean(data, "message"), status="pending")
@@ -294,7 +433,7 @@ def request_loan(db, user, data):
     return {"loanId": loan_id}
 
 
-def loan_transition(db, loan, item, user_id, other, name):
+def loan_transition(db, loan, item, user_id, other, name, issue=""):
     permitted = {
         "accept_loan": (("pending",), ("lenderId",), "accepted", "acceptedAt"),
         "decline_loan": (("pending",), ("lenderId",), "declined", None),
@@ -310,6 +449,9 @@ def loan_transition(db, loan, item, user_id, other, name):
             raise ValueError("This borrowing request has expired.")
         check_length(item, loan["startDate"], loan["dueDate"])
         reserve(db, item["id"])
+        hold_deposit(db, loan, item)
+    if name == "cancel_loan" and loan["status"] == "accepted":
+        settle_deposit(db, loan, item, 0, "Deposit")
     if name == "return_loan" or (name == "cancel_loan" and loan["status"] == "accepted"):
         release(db, item["id"])
     if name == "cancel_loan" and loan["wantedId"]:
@@ -322,9 +464,34 @@ def loan_transition(db, loan, item, user_id, other, name):
     label = {"borrowed": "handed over", "returned": "returned"}.get(updated, updated)
     notify(db, other, name, f"The loan for {item['title']} was {label}.", loan["id"])
     if name == "return_loan":
+        settle_return(db, entity(db, "loans", loan["id"], "Loan"), item, issue)
         for participant in (loan["borrowerId"], loan["lenderId"]):
             notify(db, participant, "rating_reminder",
                    f"You can now review the other participant in the {item['title']} loan.", loan["id"])
+
+
+def settle_return(db, loan, item, issue=""):
+    """Refund the deposit on return, unless the lender reports a problem."""
+    if issue:
+        put(db, "workflow_reports", loanId=loan["id"], itemId=item["id"], reporterId=loan["lenderId"],
+            reason=issue, status="open")
+        for admin in rows(db, "SELECT id FROM users WHERE role='admin' AND status='active'"):
+            notify(db, admin["id"], "report", f"A problem was reported on the return of {item['title']}.", loan["id"])
+    if issue or one(db, "SELECT id FROM workflow_reports WHERE loanId=? AND status='open'", loan["id"]):
+        if loan["depositStatus"] == "held":
+            notify(db, loan["borrowerId"], "deposit_on_hold",
+                   f"Your {loan['depositPoints']}-point deposit for {item['title']} is on hold while a moderator reviews a reported problem.",
+                   loan["id"])
+        return
+    late = returned_late(loan)
+    refund, forfeit = settle_deposit(db, loan, item, late * LATE_PENALTY_PER_DAY, "Late return points")
+    if late:
+        notify(db, loan["borrowerId"], "late_return",
+               f"{item['title']} came back {late} day{'s' if late != 1 else ''} late, so {forfeit} deposit points went to the lender.",
+               loan["id"])
+    else:
+        adjust_points(db, loan["borrowerId"], ON_TIME_BONUS, f"On-time return of {item['title']}", loan["id"])
+    adjust_points(db, loan["lenderId"], LENDER_BONUS, f"Lent {item['title']}", loan["id"])
 
 
 def loan_action(db, user, data, name, save_photo):
@@ -363,7 +530,8 @@ def loan_action(db, user, data, name, save_photo):
         notify(db, other, "rating", f"{user['name']} left a review for the {item['title']} loan.", loan["id"])
         return {"loanId": loan["id"], "ratingId": rating_id}
 
-    loan_transition(db, loan, item, uid, other, name)
+    issue = clean(data, "issue", 2000) if name == "return_loan" else ""
+    loan_transition(db, loan, item, uid, other, name, issue)
     return {"loanId": loan["id"]}
 
 
@@ -376,8 +544,36 @@ def reporting(db, user, data, name):
         if report["status"] != "open":
             raise ValueError("This report has already been resolved.")
         resolution = clean(data, "resolution", 2000, True)
+        forfeit = field(data, "forfeitPoints", 0)
+        if forfeit in ("", None):
+            forfeit = 0
+        try:
+            forfeit = int(forfeit)
+        except (TypeError, ValueError):
+            raise ValueError("Enter a whole number of deposit points.") from None
+        mark_lost = field(data, "markLost") in (True, "on", "true", "1")
         db.execute("""UPDATE workflow_reports SET status='resolved',resolution=?,resolvedBy=?,resolvedAt=?
             WHERE id=?""", (resolution, uid, now(), report["id"]))
+        loan = one(db, "SELECT * FROM loans WHERE id=?", report["loanId"]) if report["loanId"] else None
+        if loan:
+            item = entity(db, "listings", loan["itemId"], "Item")
+            if mark_lost:
+                if loan["status"] != "borrowed":
+                    raise ValueError("Only an item that is still on loan can be marked as lost.")
+                db.execute("UPDATE loans SET status='lost',returnedAt=? WHERE id=?", (now(), loan["id"]))
+                db.execute("UPDATE listings SET status='archived',updatedAt=? WHERE id=?", (now(), item["id"]))
+                loan["status"] = "lost"
+            if forfeit and loan["status"] not in ("returned", "lost"):
+                raise ValueError("Settle the deposit once the item is returned or marked as lost.")
+            open_reports = one(db, "SELECT id FROM workflow_reports WHERE loanId=? AND status='open'", loan["id"])
+            if loan["status"] in ("returned", "lost") and loan["depositStatus"] == "held" and not open_reports:
+                refund, taken = settle_deposit(db, loan, item, forfeit, "Deposit points")
+                notify(db, loan["borrowerId"], "deposit_settled",
+                       f"A moderator settled your {item['title']} deposit: {refund} points back to you, {taken} to the lender.",
+                       loan["id"])
+                if taken:
+                    notify(db, loan["lenderId"], "deposit_settled",
+                           f"You received {taken} deposit points for {item['title']}.", loan["id"])
         notify(db, report["reporterId"], "report_resolved", f"An administrator resolved your report. {resolution}", report["loanId"])
         return {"reportId": report["id"]}
 

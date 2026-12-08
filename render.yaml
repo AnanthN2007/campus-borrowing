@@ -1,0 +1,28 @@
+# Render Blueprint: a free web service that keeps its data in Turso.
+# Fill in the values marked sync: false when Render asks for them.
+services:
+  - type: web
+    name: campus-borrowing
+    runtime: python
+    plan: free
+    region: virginia
+    buildCommand: "python --version"
+    startCommand: python server.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: CAMPUS_HOST
+        value: 0.0.0.0
+      - key: CAMPUS_DEMO
+        value: "0"
+      - key: CAMPUS_DOMAIN
+        value: rvce.edu.in
+      - key: CAMPUS_ADMIN_EMAIL
+        sync: false
+      - key: CAMPUS_PUBLIC_ORIGIN
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false

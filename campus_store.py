@@ -1,6 +1,7 @@
 """SQLite storage for Campus Borrow."""
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,8 @@ SPOTS = [
     ("union", "Canteen", "Meet at the seating area by the entrance."),
     ("engineering", "Admin Block", "Meet in the reception area."),
 ]
+DEMO_USNS = {"aisha": "1RV23CS001", "arjun": "1RV24EE002", "meera": "1RV22ME003",
+             "sam": "1RV24MA004", "nina": "1RV23DE005", "admin": ""}
 USERS = [
     ("aisha", "Aisha Sharma", "Computer Science", "3", "Cedar Hall",
      "Usually around the library after class. Happy to share study gear."),
@@ -48,7 +51,8 @@ CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
     bio TEXT DEFAULT '', avatar TEXT DEFAULT '', role TEXT DEFAULT 'member',
     status TEXT DEFAULT 'active', verified INTEGER DEFAULT 0, createdAt TEXT NOT NULL,
-    branch TEXT DEFAULT '', year TEXT DEFAULT '', residence TEXT DEFAULT ''
+    branch TEXT DEFAULT '', year TEXT DEFAULT '', residence TEXT DEFAULT '',
+    usn TEXT DEFAULT '', points INTEGER NOT NULL DEFAULT 100
 );
 CREATE TABLE IF NOT EXISTS categories (id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS spots (
@@ -59,7 +63,7 @@ CREATE TABLE IF NOT EXISTS listings (
     title TEXT NOT NULL, description TEXT NOT NULL, maxDays INTEGER NOT NULL,
     categoryId TEXT NOT NULL REFERENCES categories(id), spotId TEXT NOT NULL REFERENCES spots(id),
     condition TEXT NOT NULL, photos TEXT DEFAULT '[]', status TEXT DEFAULT 'available',
-    createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+    createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, depositPoints INTEGER NOT NULL DEFAULT 10
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, userId TEXT NOT NULL REFERENCES users(id), expiresAt TEXT NOT NULL
@@ -81,11 +85,35 @@ def stamp(value=None):
     return (value or now()).isoformat(timespec="seconds")
 
 
+# Columns added after the first release. Older databases gain them on startup.
+MIGRATIONS = [
+    ("users", "usn", "TEXT DEFAULT ''"),
+    ("users", "points", "INTEGER NOT NULL DEFAULT 100"),
+    ("listings", "depositPoints", "INTEGER NOT NULL DEFAULT 10"),
+]
+
+
+def remote_database():
+    """The Turso database URL and token, when production keeps its data there."""
+    return os.getenv("TURSO_DATABASE_URL", "").strip(), os.getenv("TURSO_AUTH_TOKEN", "").strip()
+
+
 def connect(path):
+    url, token = remote_database()
+    if url:
+        import turso_db
+        return turso_db.connect(url, token)
     db = sqlite3.connect(path, timeout=15, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     return db
+
+
+def add_missing_columns(db, migrations):
+    for table, column, definition in migrations:
+        columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def initialize(path, demo, domain):
@@ -94,6 +122,7 @@ def initialize(path, demo, domain):
     try:
         db.execute("PRAGMA journal_mode = WAL")
         db.executescript(SCHEMA)
+        add_missing_columns(db, MIGRATIONS)
         db.execute("BEGIN IMMEDIATE")
         with db:
             if db.execute("SELECT 1 FROM metadata WHERE key='mode'").fetchone() is None:
@@ -113,10 +142,11 @@ def initialize(path, demo, domain):
 def seed_demo(db, domain):
     for user_id, name, branch, year, residence, bio in USERS:
         db.execute(
-            """INSERT INTO users (id,name,email,bio,role,verified,createdAt,branch,year,residence)
-            VALUES (?,?,?,?,?,1,?,?,?,?)""",
+            """INSERT INTO users (id,name,email,bio,role,verified,createdAt,branch,year,residence,usn)
+            VALUES (?,?,?,?,?,1,?,?,?,?,?)""",
             (user_id, name, f"{user_id}@{domain}", bio,
-             "admin" if user_id == "admin" else "member", stamp(), branch, year, residence),
+             "admin" if user_id == "admin" else "member", stamp(), branch, year, residence,
+             DEMO_USNS.get(user_id, "")),
         )
     for index in range(6):
         for category_index, titles in enumerate(SEED_ITEMS):
@@ -146,6 +176,7 @@ def public_user(row, viewer):
     user["verified"] = bool(user["verified"])
     if not viewer or (viewer["id"] != user["id"] and viewer["role"] != "admin"):
         user.pop("email", None)
+        user.pop("usn", None)
     return user
 
 

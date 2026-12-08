@@ -76,3 +76,10 @@
 .act-card,.act-threads,.act-conversation{background:var(--white,#fff);border:1px solid var(--line,#e1e7e4);border-radius:7px}
 .act-notice--unread{border-left:3px solid var(--accent,#245d4d)}
 .act-page .act-note{margin-bottom:10px}
+
+/* Trust points and Google sign-in */
+.trust-note { margin: 0 0 18px; padding: 12px 14px; border-radius: 12px; background: #eef3e6; font-size: 14px; line-height: 1.5; }
+.trust-note--blocked { background: #fbeee6; }
+.trust-note a { text-decoration: underline; }
+.google-signin { display: flex; justify-content: center; min-height: 44px; margin: 18px 0 6px; }
+.field small { display: block; margin-top: 6px; font-size: 12px; line-height: 1.4; }
